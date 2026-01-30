@@ -1,0 +1,2310 @@
+
+
+===== C:\Users\User\Desktop\mysim\rocketsimvis_rlgym_sim_client.py =====
+
+import socket
+import json
+
+from rlgym_sim.utils.gamestates import GameState
+
+UDP_IP = "127.0.0.1"
+UDP_PORT = 9273 # Default RocketSimVis port
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # UDP
+
+def write_physobj(physobj):
+	j = {}
+	
+	j['pos'] = physobj.position.tolist()
+	j['forward'] = physobj.forward().tolist()
+	j['up'] = physobj.up().tolist()
+	j['vel'] = physobj.linear_velocity.tolist()
+	j['ang_vel'] = physobj.angular_velocity.tolist()
+	
+	return j
+
+def write_car(player):
+	j = {}
+	
+	j['team_num'] = int(player.team_num)
+	j['phys'] = write_physobj(player.car_data)
+	
+	j['boost_amount'] = player.boost_amount * 100
+	j['on_ground'] = bool(player.on_ground)
+	j['is_demoed'] = bool(player.is_demoed)
+	j['has_flip'] = bool(player.has_flip)
+
+	return j
+
+def send_state_to_rocketsimvis(gs: GameState):
+	j = {}
+	
+	# Send ball
+	j['ball_phys'] = write_physobj(gs.ball)
+	
+	# Send cars
+	j['cars'] = []
+	for player in gs.players:
+		j['cars'].append(write_car(player))
+
+	# Send boost pad states
+	j['boost_pad_states'] = gs.boost_pads.tolist()
+	
+	# Send scores (blue is team 0, orange is team 1)
+	j['blue_score'] = int(gs.blue_score)
+	j['orange_score'] = int(gs.orange_score)
+
+	sock.sendto(json.dumps(j).encode('utf-8'), (UDP_IP, UDP_PORT))
+
+# ===============================
+# NEW: simple scoreboard updater
+# ===============================
+def update_score(gs, blue_goal=False, orange_goal=False):
+    """
+    Updates the GameState scores when a goal happens.
+    Call this before send_state_to_rocketsimvis(gs).
+    """
+    if blue_goal:
+        gs.blue_score += 1
+    elif orange_goal:
+        gs.orange_score += 1
+
+
+===== C:\Users\User\Desktop\mysim\src\arena_shaders.py =====
+
+# TODO: Having them hardcoded in strings kinda sucks for editing complex shaders
+
+ARENA_FRAG_SHADER = '''
+#version 330
+
+uniform sampler2D Texture;
+uniform vec3 ballPos;
+
+in FD {
+	vec3 vert;
+	vec3 norm;
+	vec2 text;
+	float edgeFrac;
+} inData;
+
+out vec4 f_color;
+
+void main() { 
+    bool isFloor = inData.norm.z > 0.95;
+    bool isCeil = inData.norm.z < -0.95;
+
+    float minRatio = 0.1f;
+    float ratio = clamp((inData.vert.y + 1e-1) / 6000, -1, 1);
+    if (abs(ratio) < minRatio)
+        ratio = minRatio * sign(ratio);
+
+    float colRatio = 0.2 + sqrt(abs(ratio)) * 0.8;
+    colRatio *= 0.75;
+
+    vec3 arenaCol = vec3(0, 0, 0);
+    if (ratio > 0) {
+        arenaCol.r = colRatio;
+        arenaCol.g = colRatio * 0.65;
+    } else if (ratio < 0) {
+        arenaCol.b = colRatio;
+        arenaCol.g = colRatio * 0.675;
+    }
+
+    float min_col_val = 0.35;
+    arenaCol.r = max(arenaCol.r, min_col_val);
+    arenaCol.g = max(arenaCol.g, min_col_val);
+    arenaCol.b = max(arenaCol.b, min_col_val);
+
+    // Prevent color from becoming too dark when gray
+    arenaCol = normalize(arenaCol) * max(length(arenaCol), 0.6);
+
+    f_color = vec4(arenaCol.x, arenaCol.y, arenaCol.z, 1);
+
+    float edge_ratio = float(inData.edgeFrac);
+    if (isFloor || isCeil)
+        edge_ratio *= 0.7;
+
+    float backlight = abs(abs(inData.norm.y) * 0.7 + abs(inData.norm.x) * 0.3) * 0.6 + 0.4;
+    float light_ratio = min(backlight * 0.4 + (max(0, inData.norm.z)) * 0.2, 1);
+
+    f_color.xyz *= light_ratio + edge_ratio * (1 - light_ratio);
+    f_color.a = 1;
+
+    float ball_radius = 100;
+    float circle_width = 10;
+    float min_ball_circle_norm_z = 0.5;
+    float min_fade_height = 300;
+    float max_fade_height = 900;
+    float max_height = 2000;
+    if (inData.norm.z > min_ball_circle_norm_z) {
+        if (inData.vert.z < ballPos.z - ball_radius) {
+
+            float height_ratio = clamp((ballPos.z - min_fade_height) / (max_fade_height - min_fade_height), 0, 1);
+
+            vec3 deltaToBall2D = (inData.vert - ballPos) * vec3(1, 1, 0);
+            float distToBall2D = length(deltaToBall2D);
+            float secondCircleSize = ball_radius + 100;//ball_radius * (ballPos.z / max_height);
+
+            bool inFirstCircle = distToBall2D < ball_radius && distToBall2D > (ball_radius - circle_width);
+            bool inSecondCircle = distToBall2D < secondCircleSize && distToBall2D > (secondCircleSize - circle_width);
+
+            if (inFirstCircle)
+                f_color += vec4(1, 1, 1, 1) * 0.5 * height_ratio;
+            if (inSecondCircle)
+                f_color += vec4(1, 1, 1, 1) * 0.25 * height_ratio;
+        }
+    }
+}
+ '''
+
+ARENA_GEOM_SHADER = '''
+#version 330
+
+layout (triangles) in;
+layout (triangle_strip) out;
+layout (max_vertices = 21) out;
+
+uniform mat4 m_vp;
+uniform mat4 m_model;
+
+in VD {
+	vec3 vert;
+	vec3 norm;
+	vec2 text;
+} inData[];
+
+out FD {
+	vec3 vert;
+	vec3 norm;
+	vec2 text;
+	float edgeFrac;
+} outData;
+
+out vec3 distanceToEdges;
+
+float og_distanceToLine(vec3 f, vec3 p0, vec3 p1) {
+    vec3 l = f - p0;
+    vec3 d = p1 - p0;
+
+    vec3 p = p0 + (d * (dot(l, d) / dot(d, d)));
+    return distance(f, p);
+}
+
+void main() {
+    vec3 p[3];
+    for (int i = 0; i < 3; i++)
+        p[i] = inData[i].vert;
+    
+    float wireframeWidth = 15; 
+    bool doWireframe = true;
+    
+    // Minimum size of the 3 edges
+    float minEdgeSize = 10;
+    float edgeSize = min(length(p[0]-p[1]), min(length(p[1]-p[2]), length(p[2]-p[0])));
+    if (edgeSize < minEdgeSize)
+        doWireframe = false;
+        
+    wireframeWidth = min(wireframeWidth, edgeSize * 2);
+        
+    // Aveage position of the triangle
+    vec3 center = (p[0] + p[1] + p[2]) / 3;
+    
+    // Inner points
+    vec3 ip[3];
+    for (int i = 0; i < 3; i++) {
+        vec3 vert = inData[i].vert;
+    
+        vec3 deltaToCenter = center - vert;
+        float distToCenter = length(deltaToCenter);
+        vec3 dirToCenter = deltaToCenter / distToCenter;
+        if (distToCenter < 1e-5)
+            dirToCenter = vec3(0, 0, 0);
+                
+        vert += dirToCenter * wireframeWidth;
+        ip[i] = vert;
+    }
+    
+    if (doWireframe) {
+        vec3 norm = (inData[0].norm + inData[1].norm + inData[2].norm) / 3;
+        vec2 text = (inData[0].text + inData[1].text + inData[2].text) / 3;
+        outData.norm = norm;
+        outData.text = text;
+        
+        outData.edgeFrac = 0;
+        {
+            for (int i = 0; i < 3; i++) {
+                
+                outData.vert = ip[i];
+                
+                gl_Position = m_vp * m_model * vec4(outData.vert, 1);
+                
+                EmitVertex();
+            }
+            EndPrimitive();
+        }
+    
+        outData.edgeFrac = 1;
+        {
+            vec3 ovs[4*3];
+            for (int i = 0; i < 3; i++) {
+                ovs[i*4 + 0] = p[(0 + i) % 3];
+                ovs[i*4 + 1] = ip[(0 + i) % 3];
+                ovs[i*4 + 2] = p[(2 + i) % 3];
+                ovs[i*4 + 3] = ip[(2 + i) % 3];
+            }
+            
+            for (int i = 0; i < 3; i++) {
+                for (int j = 0; j < 4; j++) {
+                    outData.vert = ovs[i * 4 + j];
+                    
+                    gl_Position = m_vp * m_model * vec4(outData.vert, 1);
+                    
+                    EmitVertex();
+                }
+                EndPrimitive();
+            }
+        }
+    } else {
+        for (int i = 0; i < 3; i++) {
+            
+            outData.vert = inData[i].vert;
+            outData.norm = inData[i].norm;
+            outData.text = inData[i].text;
+            outData.edgeFrac = 0;
+            
+            gl_Position = m_vp * m_model * vec4(p[i], 1);
+            
+            EmitVertex();
+        }
+        EndPrimitive();
+    }
+    
+    /*
+    for (int itr = 0; itr < 2; itr++) {
+        if (!doWireframe && itr == 0)
+            continue;
+    
+        for (int i = 0; i < 3; i++) {
+    
+            vec3 vert = inData[i].vert;
+    
+            vec3 deltaToCenter = center - vert;
+            float distToCenter = length(deltaToCenter);
+            vec3 dirToCenter = deltaToCenter / distToCenter;
+            if (distToCenter < 1e-5)
+                dirToCenter = vec3(0, 0, 0);
+            
+            if (doWireframe && itr == 0) {
+                vert += dirToCenter * wireframeWidth;
+            }
+            
+            outData.vert = vert;
+            outData.norm = inData[i].norm;
+            outData.text = inData[i].text;
+            outData.edgeFrac = float(itr == 1);
+    
+            gl_Position = m_vp * m_model * vec4(vert, 1);
+            if (itr == 1) {
+                gl_Position.z += 1e-2;
+            }
+            
+            if (i == 0) {
+                distanceToEdges = vec3(og_distanceToLine(p[0], p[1], p[2]), 0.0, 0.0);
+            } else if (i == 1) {
+                distanceToEdges = vec3(0.0, og_distanceToLine(p[1], p[2], p[0]), 0.0);
+            } else {
+                distanceToEdges = vec3(0.0, 0.0, og_distanceToLine(p[2], p[0], p[1]));
+            }
+            EmitVertex();
+        }
+        EndPrimitive();
+    }
+    */
+}
+'''
+
+ARENA_VERT_SHADER = '''
+#version 330
+
+uniform mat4 m_vp;
+uniform mat4 m_model;
+
+in vec3 in_position;
+in vec4 in_normal;
+in vec2 in_texcoord_0;
+in vec3 in_color;
+
+out VD {
+	vec3 vert;
+	vec3 norm;
+	vec2 text;
+} outData;
+
+noperspective out vec2 windowPosition;
+
+void main() {
+    outData.vert = in_position;
+
+    mat4 modelRot = m_model;
+	for (int i = 0; i < 4; i++)
+		for (int j = 0; j < 4; j++)
+			if (i == 3 || j == 3)
+				modelRot[i][j] = (i == j) ? 1 : 0;
+
+    outData.norm = (modelRot * in_normal).xyz;
+    outData.text = in_texcoord_0;
+    gl_Position = m_vp * m_model * vec4(in_position, 1.0);
+    windowPosition = in_position.xy;
+}
+'''
+
+===== C:\Users\User\Desktop\mysim\src\config.py =====
+
+class ConfigVal:
+    def __init__(self, default, min, max):
+        self.val = float(default)
+        self.min = float(min)
+        self.max = float(max)
+
+    def __float__(self):
+        return self.val
+
+class Config:
+    def __init__(self):
+        self.camera_distance = ConfigVal(300, 100, 500)
+        self.camera_height = ConfigVal(120, 0, 300)
+        self.camera_fov = ConfigVal(75, 20, 120)
+        self.camera_bird_fov = ConfigVal(60, 20, 120)
+
+        self.camera_lean_height_scale = ConfigVal(1.0, 0, 1)
+        self.camera_lean_dist_scale = ConfigVal(0.1, 0, 1)
+        self.camera_lean_min_height_clamp = ConfigVal(300, 0, 500)
+        # Boost ribbon colors per team stored as RGB tuples (0.0 - 1.0)
+        # Default: blue-ish for team 0, orange for team 1
+        self.boost_color_team0 = (0.3, 0.7, 1.0)
+        self.boost_color_team1 = (1.0, 0.4, 0.0)
+
+===== C:\Users\User\Desktop\mysim\src\const.py =====
+
+import os
+
+ROOT_PATH = os.path.normpath(os.path.join(__file__, '../../')) + "/"
+DATA_DIR_PATH = ROOT_PATH + "data/"
+
+WINDOW_SIZE_X = 1440
+WINDOW_SIZE_Y = 960
+
+===== C:\Users\User\Desktop\mysim\src\main.py =====
+
+import os
+import math
+import random
+import threading
+import sys 
+import argparse
+import copy
+import struct
+
+from const import *
+from shaders import *
+from arena_shaders import *
+from socket_listener import SocketListener
+from state_manager import *
+from ribbon import *
+from outline_renderer import OutlineRenderer
+import ui
+from ui import get_ui, QUIBarWidget, QRSVWindow
+from config import Config, ConfigVal
+
+import moderngl
+import moderngl_window
+import moderngl_window.loaders.scene.wavefront as wvf
+from moderngl_window import resources
+from moderngl_window.meta import TextureDescription
+from state_manager import global_state_manager, global_state_mutex
+
+
+from PyQt5 import QtOpenGL, QtWidgets
+from PyQt5.QtCore import QSize, Qt
+from PyQt5.QtGui import QScreen, QColor
+
+from OpenGL.GL import *
+from OpenGL.GLU import *
+
+import numpy as np
+
+from pyrr import Quaternion, Matrix33, Matrix44, Vector3, Vector4
+
+import pywavefront
+
+# TODO: Move
+def safe_normalize(vec: pyrr.Vector3):
+    length = max(vec.length, 1e-6)
+    return vec / length
+
+# TODO: Move game logic out of here
+class QRSVGLWidget(QtOpenGL.QGLWidget):
+    def __init__(self, screen: QScreen):
+
+        self.config = Config()
+
+        self.spectate_count = 0
+        self.spectate_idx = 0
+        self.prev_interp_ratio = 0
+        self.car_cam_time = 0
+        self.last_render_time = time.time()
+        self.fps_counter = 0
+        self.last_fps = 0
+        self.prev_state = None # type: GameState
+
+        ########################################################################
+
+        self.samples = 4
+
+        fmt = QtOpenGL.QGLFormat()
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QtOpenGL.QGLFormat.CoreProfile)
+        fmt.setDepthBufferSize(24)
+        fmt.setStencilBufferSize(8)
+        fmt.setDoubleBuffer(True)
+        fmt.setSwapInterval(1)
+
+        if self.samples > 1:
+            fmt.setSampleBuffers(True)
+            fmt.setSamples(int(self.samples))
+
+        super(QRSVGLWidget, self).__init__(fmt, None)
+
+        self.setMouseTracking(True)
+
+    def load_texture_2d(self, path: str) -> moderngl.Texture:
+        return resources.textures.load(TextureDescription(path=path))
+
+    def initializeGL(self):
+
+        self.ctx = moderngl.create_context()
+        moderngl_window.activate_context(None, self.ctx)
+
+        ##########################################
+
+        print("Creating shader programs...")
+
+        self.prog = self.ctx.program(
+            vertex_shader=VERT_SHADER,
+            fragment_shader=FRAG_SHADER,
+        )
+
+        self.prog_arena = self.ctx.program(
+            vertex_shader=ARENA_VERT_SHADER,
+            fragment_shader=ARENA_FRAG_SHADER,
+            geometry_shader=ARENA_GEOM_SHADER
+        )
+
+        print("Creating outline renderer...")
+        #self.outline_renderer = OutlineRenderer(self.ctx, (self.width(), self.height())) # TODO: Fix resizing bugs
+        self.outline_renderer = None # Disabled due to weird shader compilation issues
+
+        print("Linking shader varaibles...")
+        self.pr_m_vp = self.prog['m_vp']
+        self.pr_m_model = self.prog['m_model']
+        self.pr_global_color = self.prog['globalColor']
+        self.pr_camera_pos = self.prog['cameraPos']
+
+        self.pra_m_vp = self.prog_arena['m_vp']
+        self.pra_m_model = self.prog_arena['m_model']
+        self.pra_ball_pos = self.prog_arena['ballPos']
+
+        ##########################################
+
+        self.ball_ribbon = RibbonEmitter()
+        self.car_ribbons = []
+
+        print("Data path:", DATA_DIR_PATH)
+        print("Loading models and textures...")
+
+        self.vaos = {}
+        self.load_vao("ArenaMeshCustom.obj", self.prog_arena)
+
+        self.load_vao("Octane.obj")
+        self.load_vao("Ball.obj")
+
+        self.load_vao("BoostPad_Small_0.obj")
+        self.load_vao("BoostPad_Small_1.obj")
+        self.load_vao("BoostPad_Big_0.obj")
+        self.load_vao("BoostPad_Big_1.obj")
+
+        self.ts_octane = [
+            self.load_texture_2d(DATA_DIR_PATH + "T_Octane_B.png"),
+            self.load_texture_2d(DATA_DIR_PATH + "T_Octane_O.png")
+        ]
+        self.t_ball = self.load_texture_2d(DATA_DIR_PATH + "T_Ball.png")
+        self.t_boostpad = self.load_texture_2d(DATA_DIR_PATH + "T_BoostPad.png")
+        self.t_boost_glow = self.load_texture_2d(DATA_DIR_PATH + "T_Boost_Glow.png")
+        self.t_black = self.load_texture_2d(DATA_DIR_PATH + "T_Black.png")
+        self.t_none = self.load_texture_2d(DATA_DIR_PATH + "T_None.png")
+
+        ############################################
+
+        # Make ribbon mesh
+        self.ribbon_max_verts = 1000
+        self.ribbon_verts = np.random.randn(self.ribbon_max_verts * 3) * 100
+        self.ribbon_vbo = self.ctx.buffer(self.ribbon_verts.astype('f4'))
+        self.ribbon_vao = self.ctx.simple_vertex_array(self.prog, self.ribbon_vbo, "in_position")
+        self.vaos['ribbon'] = self.ribbon_vao
+
+        # Make debug lines mesh
+        self.lines_max_verts = RenderState.MAX_LINES * 2
+        self.lines_verts = np.random.randn(self.lines_max_verts * 3) * 100
+        self.lines_vbo = self.ctx.buffer(self.lines_verts.astype('f4'))
+        self.lines_vao = self.ctx.simple_vertex_array(self.prog, self.lines_vbo, "in_position")
+        self.vaos['render_lines'] = self.lines_vao
+
+        ############################################
+
+        # Auto-enable multisampling if we have multiple samples
+        self.ctx.multisample = self.samples > 1
+
+        ############################################
+
+        print("Done.")
+
+    def load_vao(self, model_name, program = None):
+        loader = wvf.Loader(wvf.SceneDescription(path = DATA_DIR_PATH + "/" + model_name))
+        model = loader.load()
+        self.vaos[model_name] = model.root_nodes[0].mesh.vao.instance(self.prog if (program is None) else program)
+        if not (self.outline_renderer is None):
+            self.outline_renderer.load_vao(model_name, model)
+
+    def render_model(self,
+                     pos, forward, up,
+                     model_name, texture, scale = 1.0, global_color = None,
+                     mode = moderngl.TRIANGLES, outline_color: Vector3 = None, vert_amount = None):
+
+        if pos is None:
+            model_mat = Matrix44.identity()
+        else:
+            pos = Vector3(pos)
+            forward = Vector3(forward)
+            up = Vector3(up)
+            right = Vector3(pyrr.vector3.cross(forward, up))
+
+            forward *= scale
+            right *= scale
+            up *= scale
+
+            model_mat = Matrix44([
+                forward[0], forward[1], forward[2], 0,
+                -right[0], -right[1], -right[2], 0,
+                up[0], up[1], up[2], 0,
+                pos[0], pos[1], pos[2], 1
+            ])
+
+        self.pr_m_model.write(model_mat.astype('f4'))
+        self.pra_m_model.write(model_mat.astype('f4'))
+
+        if global_color is None:
+            global_color = Vector4((0, 0, 0, 0))
+        self.pr_global_color.write(global_color.astype('f4'))
+
+        if texture is not None:
+            texture.use()
+        else:
+            self.t_none.use()
+
+        self.ctx.screen.use()
+        self.vaos[model_name].render(mode, vertices=(-1 if (vert_amount is None) else vert_amount))
+
+        if outline_color is not None:
+            self.outline_renderer.use_framebuf()
+            self.outline_renderer.pr_m_model.write(model_mat.astype('f4'))
+            self.outline_renderer.pr_color.write(Vector4((outline_color.x, outline_color.y, outline_color.z, 1)).astype('f4'))
+            self.outline_renderer.vaos[model_name].render(mode)
+
+    def render_ribbon(self, ribbon: RibbonEmitter, camera_pos, lifetime, width, start_taper_time, color):
+        if len(ribbon.points) == 0:
+            return
+
+        vertices = []
+
+        first_point = ribbon.points[0]
+        cam_to_ribbon_dir = safe_normalize(-(first_point.pos - camera_pos))
+        ribbon_away_dir = safe_normalize(first_point.vel)
+        ribbon_sideways_dir = ribbon_away_dir.cross(cam_to_ribbon_dir)
+
+        for point in ribbon.points: # type: RibbonPoint
+            if not point.connected:
+                continue
+
+            if point.time_active < start_taper_time:
+                width_scale = point.time_active / start_taper_time
+            else:
+                width_scale = 1 - (point.time_active / lifetime)
+
+            offset = ribbon_sideways_dir * width * width_scale
+            for i in range(2):
+                offset_scale = 1 if (i == 1) else -1
+                vertex_pos = point.pos + (offset * offset_scale)
+                if len(vertices) < self.ribbon_max_verts:
+                    vertices.append(vertex_pos)
+                else:
+                    break
+
+        if len(vertices) > 0:
+            while len(vertices) < self.ribbon_max_verts:
+                vertices.append(vertices[-1])
+        else:
+            return
+
+        self.ribbon_vbo.write(np.array(vertices).astype('f4'), 0)
+
+        glDisable(GL_CULL_FACE)
+        self.render_model(
+            None, None, None,
+            "ribbon", self.t_none, scale=20,
+            global_color=color,
+            mode=moderngl.TRIANGLE_STRIP
+        )
+        glEnable(GL_CULL_FACE)
+
+    def calc_camera_state(self, state, interp_ratio, delta_time):
+        pos = Vector3((-4000, 0, 1000))
+        ball_pos = state.ball_state.get_pos(interp_ratio)
+
+        cam_dir = safe_normalize(ball_pos - pos)
+
+        is_spectating_car = self.spectate_idx > -1 and len(state.car_states) > self.spectate_idx
+        if is_spectating_car:
+            car_pos = state.car_states[self.spectate_idx].phys.get_pos(interp_ratio)
+            car_vel = state.car_states[self.spectate_idx].phys.get_vel(interp_ratio)
+            car_forward = state.car_states[self.spectate_idx].phys.get_forward(interp_ratio)
+
+            # Calculate ball cam
+            if True:
+                height = self.config.camera_height.val
+                dist = self.config.camera_distance.val
+
+                ball_cam_offset_dir = safe_normalize(safe_normalize(ball_pos - car_pos) * Vector3((1, 1, 0))).normalized
+
+                # As we tilt up, move the camera down
+                lean_scale = safe_normalize(ball_pos - car_pos).z
+                height_clamp = abs(ball_pos.z - car_pos.z) / self.config.camera_lean_min_height_clamp.val
+                if lean_scale > 0:
+                    height *= 1 - min(lean_scale * self.config.camera_lean_height_scale.val, height_clamp)
+
+                    # As we tilt up, move the camera closer
+                    dist *= 1 - lean_scale * self.config.camera_lean_dist_scale.val
+
+                ball_cam_offset = -ball_cam_offset_dir * dist
+                ball_cam_offset.z += height
+
+                # Make sure we are actually of the correct distance
+                ball_cam_offset = safe_normalize(ball_cam_offset) * dist
+                ball_cam_pos = car_pos + ball_cam_offset
+                ball_cam_dir = safe_normalize(ball_pos - ball_cam_pos)
+
+            # Calculate car cam dir
+            if True:
+                if car_vel.length > 0:
+                    car_cam_dir = safe_normalize(car_vel * Vector3((1, 1, 0)))
+                else:
+                    car_cam_dir = (car_forward * Vector3((1, 1, 0)))
+                    if car_cam_dir.length > 0:
+                        car_cam_dir = safe_normalize(car_cam_dir)
+                    else:
+                        car_cam_dir = Vector3((1, 1, 0))
+                car_cam_offset = -car_cam_dir * self.config.camera_distance.val
+                car_cam_offset.z = self.config.camera_height.val
+                car_cam_pos = car_pos + car_cam_offset
+
+            # Determine if dribbling
+            car_ball_delta = ball_pos - car_pos
+            dribbling = False
+            if car_vel.length > 500:
+                if 90 < car_ball_delta.z < 200:
+                    if (car_ball_delta * Vector3((1, 1, 0))).length < 135:
+                        if ball_pos.z < 300:
+                            dribbling = True
+
+            car_cam_start_delay = 0.25
+            car_cam_max_time = 0.65
+            car_cam_inc_speed = 0.8
+            car_cam_dec_speed = 0.5
+            if car_ball_delta.length > 1000:
+                car_cam_dec_speed *= 2 # Speed up when ball moved away quickly
+
+            if dribbling:
+                self.car_cam_time += car_cam_inc_speed * delta_time
+            else:
+                self.car_cam_time = min(self.car_cam_time, car_cam_max_time)
+                self.car_cam_time = max(0, self.car_cam_time - car_cam_dec_speed * delta_time)
+
+            # TODO: Auto car-cam is annoying, activates at bad times
+            car_cam_ratio = np.clip((self.car_cam_time - car_cam_start_delay) / (car_cam_max_time - car_cam_start_delay), 0, 1)
+
+            pos = ball_cam_pos*(1-car_cam_ratio) + car_cam_pos*car_cam_ratio
+            cam_dir = safe_normalize(ball_cam_dir*(1-car_cam_ratio) + car_cam_dir*car_cam_ratio)
+        else:
+            self.car_cam_time = 0
+
+        return pos, pos + cam_dir, (self.config.camera_fov.val if is_spectating_car else self.config.camera_bird_fov.val)
+
+    def paintGL(self):
+        width, height = self.width(), self.height()
+        self.ctx.viewport = (0, 0, width, height)
+
+        cur_time = time.time()
+        delta_time = cur_time - self.last_render_time
+        self.render(cur_time, delta_time, width, height)
+
+        self.fps_counter += 1
+
+        if int(cur_time) > int(self.last_render_time):
+            self.last_fps = self.fps_counter
+            self.fps_counter = 2
+
+        self.last_render_time = cur_time
+
+        self.update()
+
+    def render(self, total_time, delta_time, width, height):
+        with global_state_mutex:
+            if not global_state_manager.state.ball_state.has_rot:
+                global_state_manager.state.ball_state.rotate_with_ang_vel(delta_time)
+
+            state = copy.deepcopy(global_state_manager.state)
+        self.prev_state = state
+        self.spectate_count = len(state.car_states)
+
+        while len(self.car_ribbons) != len(state.car_states):
+            if len(self.car_ribbons) < len(state.car_states):
+                self.car_ribbons.append(RibbonEmitter())
+            else:
+                self.car_ribbons.pop()
+
+        cur_time = time.time()
+        interp_interval = max(state.recv_interval, 1e-6)
+        interp_ratio = min(max((cur_time - state.recv_time) / interp_interval, 0), 1)
+
+        if not (self.outline_renderer is None):
+            self.outline_renderer.clear()
+
+        self.ctx.clear(0, 0, 0)
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.enable(moderngl.BLEND)
+
+        self.ctx.cull_face = "back"
+        self.ctx.front_face = "cw"
+        self.ctx.enable(moderngl.CULL_FACE)
+
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) # Normal blending
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR) # Use linear interpolation of pixels for supersampling
+
+        camera_pos, camera_target_pos, camera_fov = self.calc_camera_state(state, interp_ratio, delta_time)
+        proj = Matrix44.perspective_projection(camera_fov, -width/height, 0.1, 50 * 1000.0)
+        lookat = Matrix44.look_at(
+            camera_pos,
+            camera_target_pos,
+            (0.0, 0.0, 1.0),
+        )
+
+        self.pr_camera_pos.write(camera_pos.astype('f4'))
+        self.pr_m_vp.write((proj * lookat).astype('f4'))
+        self.pra_m_vp.write((proj * lookat).astype('f4'))
+        if not (self.outline_renderer is None):
+            self.outline_renderer.pr_m_vp.write((proj * lookat).astype('f4'))
+
+        if not (state.boost_pad_states is None) and state.gamemode != "heatseeker": # Render boost pads
+            for i in range(len(state.boost_pad_states)):
+                is_big = state.is_boost_big(i)
+
+                is_active = state.boost_pad_states[i]
+
+                pos = state.boost_pad_locations[i].copy()
+                pos.z = 0
+
+                model_name = "BoostPad"
+                model_name += "_Big_" if is_big else "_Small_"
+                model_name += "1" if is_active else "0"
+                model_name += ".obj"
+
+                self.render_model(
+                    pos, Vector3((1, 0, 0)), Vector3((0, 0, 1)),
+                    model_name,
+                    self.t_boostpad,
+                    scale=2.5,
+                )
+
+        if True: # Render ball
+            ball_phys = state.ball_state
+            ball_pos = ball_phys.get_pos(interp_ratio)
+            self.render_model(
+                ball_pos,
+                ball_phys.get_forward(interp_ratio), ball_phys.get_up(interp_ratio), 'Ball.obj', self.t_ball,
+
+                #outline_color = Vector4((1, 1, 1, 1))
+            )
+
+            # 🥅 Accurate goal detection (matches Rocket League hitbox zones)
+            goal_y = 5120        # back of the net (approx)
+            goal_width_x = 900   # posts are around ±820
+            goal_height_z = 700  # crossbar height
+
+            # Track previous position to detect crossing event
+            if not hasattr(self, "prev_ball_pos"):
+                self.prev_ball_pos = ball_pos
+
+            crossed_blue = (
+                self.prev_ball_pos.y >= -goal_y and
+                ball_pos.y < -goal_y and
+                abs(ball_pos.x) < goal_width_x and
+                ball_pos.z < goal_height_z
+            )
+            crossed_orange = (
+                self.prev_ball_pos.y <= goal_y and
+                ball_pos.y > goal_y and
+                abs(ball_pos.x) < goal_width_x and
+                ball_pos.z < goal_height_z
+            ) 
+
+            if crossed_blue:
+                with global_state_mutex:
+                    global_state_manager.state.orange_score += 1
+                print(f"🎯 GOAL for ORANGE!  Blue {global_state_manager.state.blue_score} - Orange {global_state_manager.state.orange_score}")
+                # Reset ball to center
+                with global_state_mutex:
+                    global_state_manager.state.ball_state.next_pos = Vector3((0, 0, 100))
+                    global_state_manager.state.ball_state.prev_pos = Vector3((0, 0, 100))
+
+            elif crossed_orange:
+                with global_state_mutex:
+                    global_state_manager.state.blue_score += 1
+                print(f"💙 GOAL for BLUE!  Blue {global_state_manager.state.blue_score} - Orange {global_state_manager.state.orange_score}")
+                # Reset ball to center
+                with global_state_mutex:
+                    global_state_manager.state.ball_state.next_pos = Vector3((0, 0, 100))
+                    global_state_manager.state.ball_state.prev_pos = Vector3((0, 0, 100))
+
+            # Save last position
+            self.prev_ball_pos = ball_pos
+
+            if state.gamemode == "heatseeker": # Update and render ball ribbon
+                ball_speed = ball_phys.get_vel(interp_ratio).length
+                speed_frac = (max(0, min(1, ball_speed / 2800)) ** 2)
+                ribbon_alpha = 0.75
+                ribbon_lifetime = 0.8
+
+                self.ball_ribbon.update(
+                    ball_speed > 600,
+                    0,
+                    ball_pos,
+                    Vector3((100,0,0)),
+                    ribbon_lifetime,
+                    delta_time
+                )
+
+                if ball_phys.is_teleporting():
+                    self.ball_ribbon.points.clear()
+
+                self.render_ribbon(
+                    self.ball_ribbon,
+                    camera_pos,
+                    ribbon_lifetime,
+                    width=50,
+                    start_taper_time=ribbon_lifetime / 10,
+                    color=Vector4((1, 1, 1, ribbon_alpha))
+                )
+
+        # Render cars and their ribbons
+        RIBBON_LIFETIME = 0.3
+        for i in range(len(state.car_states)):
+            car_state = state.car_states[i]
+            car_ribbon = self.car_ribbons[i]
+
+            car_pos = car_state.phys.get_pos(interp_ratio)
+            car_forward = car_state.phys.get_forward(interp_ratio)
+            car_up = car_state.phys.get_up(interp_ratio)
+
+            # Render car model (Octane)
+            try:
+                tex = self.ts_octane[car_state.team_num]
+            except Exception:
+                tex = self.t_none
+
+            self.render_model(
+                car_pos,
+                car_forward, car_up,
+                'Octane.obj', tex,
+            )
+
+            # Update and render car ribbon
+            ribbon_emit_pos = car_pos - (car_forward * 40) + (car_up * 10)
+            ribbon_vel = car_forward * -100
+            car_ribbon.update(
+                car_state.is_boosting,
+                0,
+                ribbon_emit_pos,
+                ribbon_vel,
+                RIBBON_LIFETIME,
+                delta_time
+            )
+
+            if car_state.phys.is_teleporting():
+                car_ribbon.points.clear()
+
+            # Blue and Orange team boost colors from config
+            if car_state.team_num == 0:
+                c = self.config.boost_color_team0
+            else:
+                c = self.config.boost_color_team1
+            boost_color = Vector4((c[0], c[1], c[2], 1.0))
+
+            self.render_ribbon(
+                car_ribbon,
+                camera_pos,
+                RIBBON_LIFETIME,
+                20,
+                RIBBON_LIFETIME / 10,
+                boost_color
+            )
+
+
+
+        ###########################################
+
+        self.pra_ball_pos.write(state.ball_state.get_pos(interp_ratio).astype('f4'))
+        self.render_model(
+            None, None, None,
+            model_name='ArenaMeshCustom.obj', texture=self.t_none, scale=1, global_color=Vector4((1,1,1,1))
+        )
+
+        if not (self.outline_renderer is None):
+            self.outline_renderer.render_quad()
+
+        ###########################################
+
+        if len(state.render_state.lines) > 0:
+
+            vertices_flat = np.array(state.render_state.lines).flatten()
+            num_verts = vertices_flat.shape[0] // 3
+
+            # TODO: Manual construction of VBO and VAO every frame is very inefficient
+            # Instead, maybe keep a buffer of the max number of vertices and do a partial render from the occupied regions
+            self.lines_vbo.write(vertices_flat.astype('f4'))
+
+            self.ctx.disable(moderngl.DEPTH_TEST)
+
+            self.render_model(
+                None, None, None,
+                "render_lines", self.t_boost_glow, 1, Vector4((1, 1, 1, 1)),
+                mode=GL_LINES,
+                vert_amount=num_verts
+            )
+            self.ctx.enable(moderngl.DEPTH_TEST)
+
+        # Draw boost meter circle in bottom right
+        if 0 <= self.spectate_idx < len(state.car_states):
+            player_boost = state.car_states[self.spectate_idx].boost_amount
+
+            # Circle boost meter settings
+            radius = 50
+            margin = 30
+            center_x = width - radius - margin
+            center_y = height - radius - margin
+            segments = 32
+
+            # Set 2D overlay projection
+            ortho_proj = Matrix44.orthogonal_projection(0, width, height, 0, -1, 1)
+            self.pr_m_vp.write(ortho_proj.astype('f4'))
+            self.ctx.disable(moderngl.DEPTH_TEST)
+
+            # Draw outer circle (background)
+            import math
+            circle_verts = []
+            for i in range(segments):
+                angle1 = (i / segments) * 2 * math.pi
+                angle2 = ((i + 1) / segments) * 2 * math.pi
+                x1 = center_x + radius * math.cos(angle1)
+                y1 = center_y + radius * math.sin(angle1)
+                x2 = center_x + radius * math.cos(angle2)
+                y2 = center_y + radius * math.sin(angle2)
+                circle_verts.append(Vector3((x1, y1, 0)))
+                circle_verts.append(Vector3((x2, y2, 0)))
+
+            circle_array = np.array(circle_verts).flatten()
+            self.lines_vbo.write(circle_array.astype('f4'))
+            self.render_model(
+                None, None, None,
+                "render_lines", self.t_none, 1, Vector4((0.3, 0.3, 0.3, 0.9)),
+                mode=GL_LINES,
+                vert_amount=len(circle_verts)
+            )
+
+            # Draw boost arc (starts from top, goes clockwise)
+            if player_boost > 0:
+                boost_segments = int((player_boost) * segments)
+                arc_verts = []
+
+                # Color based on boost amount
+                if player_boost > 0.66:
+                    color = Vector4((1.0, 0.8, 0.0, 0.95))  # Gold
+                elif player_boost > 0.33:
+                    color = Vector4((1.0, 0.5, 0.0, 0.95))  # Orange
+                else:
+                    color = Vector4((1.0, 0.2, 0.0, 0.95))  # Red
+
+                for i in range(boost_segments):
+                    # Start from top (-90 degrees) and go clockwise
+                    angle1 = (-math.pi / 2) + (i / segments) * 2 * math.pi
+                    angle2 = (-math.pi / 2) + ((i + 1) / segments) * 2 * math.pi
+
+                    # Outer arc
+                    x1_outer = center_x + radius * math.cos(angle1)
+                    y1_outer = center_y + radius * math.sin(angle1)
+                    x2_outer = center_x + radius * math.cos(angle2)
+                    y2_outer = center_y + radius * math.sin(angle2)
+
+                    # Inner arc (thicker line)
+                    inner_radius = radius - 8
+                    x1_inner = center_x + inner_radius * math.cos(angle1)
+                    y1_inner = center_y + inner_radius * math.sin(angle1)
+                    x2_inner = center_x + inner_radius * math.cos(angle2)
+                    y2_inner = center_y + inner_radius * math.sin(angle2)
+
+                    arc_verts.extend([
+                        Vector3((x1_outer, y1_outer, 0)),
+                        Vector3((x2_outer, y2_outer, 0)),
+                        Vector3((x1_inner, y1_inner, 0)),
+                        Vector3((x2_inner, y2_inner, 0)),
+                        Vector3((x1_outer, y1_outer, 0)),
+                        Vector3((x1_inner, y1_inner, 0)),
+                    ])
+
+                if len(arc_verts) > 0:
+                    arc_array = np.array(arc_verts).flatten()
+                    self.lines_vbo.write(arc_array.astype('f4'))
+                    self.render_model(
+                        None, None, None,
+                        "render_lines", self.t_none, 1, color,
+                        mode=GL_TRIANGLES,
+                        vert_amount=len(arc_verts)
+                    )
+
+            self.ctx.enable(moderngl.DEPTH_TEST)
+
+        ###########################################
+
+        ui_text = ""
+        ui_text += "Render FPS: {}".format(self.last_fps) + "\n"
+        ui_text += "Connected: {}".format(state.recv_time > 0) + "\n"
+        if state.recv_interval > 0:
+            ui_text += "Network rate: {:.2f}fps".format(1 / state.recv_interval) + "\n"
+        ui_text += "Ball speed: {:.2f}kph".format(state.ball_state.prev_vel.length * (9 / 250)) + "\n"
+        get_ui().set_text(ui_text)
+        # 🧠 Update boost meter safely
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "bar_widget"):
+            try:
+                # Make sure we have a valid spectate index
+                if 0 <= self.spectate_idx < len(state.car_states):
+                    car = state.car_states[self.spectate_idx]
+                    parent.bar_widget.set_boost(car.boost_amount * 100, parent.width(), parent.height())
+                else:
+                    # Hide or reset boost when not spectating
+                    parent.bar_widget.set_boost(-1, parent.width(), parent.height())
+            except Exception as e:
+                print("Boost meter update failed:", e)
+
+        # 🧾 Update scoreboard with live game scores if available
+        if parent is not None and hasattr(parent, "scoreboard"):
+            try:
+                # Check if state contains score info
+                if hasattr(state, "blue_score") and hasattr(state, "orange_score"):
+                    parent.scoreboard.set_scores(state.blue_score, state.orange_score)
+                elif hasattr(state, "score"):  # Some builds store it in a dict
+                    parent.scoreboard.set_scores(state.score[0], state.score[1])
+                else:
+                    parent.scoreboard.set_scores(0, 0)
+            except Exception as e:
+                print("Scoreboard update failed:", e)
+
+
+
+
+
+        ###########################################
+
+        self.prev_interp_ratio = interp_ratio
+
+        ####################################################
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if self.spectate_count == 0:
+                return
+
+            self.spectate_idx += 1;
+            if self.spectate_idx >= self.spectate_count:
+                self.spectate_idx = -1
+
+    def keyPressEvent(self, event):
+        # Switch to player closest to ball
+        if event.key() == Qt.Key_P:
+            if not (self.prev_state is None):
+                closest_idx = -1
+                closest_dist = 100_000
+                for i in range(len(self.prev_state.car_states)):
+                    player = self.prev_state.car_states[i] # type: CarState
+                    dist_to_ball = (player.phys.next_pos - self.prev_state.ball_state.next_pos).length
+                    if dist_to_ball < closest_dist:
+                        closest_idx = i
+                        closest_dist = dist_to_ball
+
+                self.spectate_idx = closest_idx
+
+
+g_socket_listener = None
+def run_socket_thread(port):
+    global g_socket_listener
+    g_socket_listener = SocketListener()
+    g_socket_listener.run(port)
+
+def main():
+    #cmd_args = arg_parser.parse_args()
+    port = 9273
+    
+    print("Starting RocketSimVis...")
+
+    print("Starting socket thread...")
+    socket_thread = threading.Thread(target=run_socket_thread, args=(int(port),))
+    socket_thread.start()
+
+    print("Starting visualizer window...")
+
+    app = QtWidgets.QApplication([])
+    ui.update_scaling_factor(app)
+
+    window = QRSVWindow(QRSVGLWidget(app.primaryScreen()))
+    window.showNormal()
+    app.exec_()
+
+    print("Shutting down...")
+    g_socket_listener.stop_async()
+    exit()
+
+if __name__ == "__main__":
+    main()
+
+===== C:\Users\User\Desktop\mysim\src\outline_renderer.py =====
+
+import moderngl
+from moderngl_window import geometry
+from OpenGL.GL import *
+
+import outline_shaders
+
+from pyrr import Matrix44
+
+import numpy as np
+
+class OutlineRenderer:
+    def __init__(self, ctx: moderngl.Context, window_size):
+        self.ctx = ctx
+        self.window_size = window_size
+
+        self.vaos = {}
+
+        self.prog_unlit = ctx.program(
+            vertex_shader=outline_shaders.UNLIT_VERT_SHADER,
+            fragment_shader=outline_shaders.UNLIT_FRAG_SHADER
+        )
+
+        self.prog_blur = ctx.program(
+            vertex_shader=outline_shaders.BLUR_VERT_SHADER,
+            fragment_shader=outline_shaders.BLUR_FRAG_SHADER
+        )
+
+        self.pr_m_vp = self.prog_unlit['m_vp']
+        self.pr_m_model = self.prog_unlit['m_model']
+        self.pr_color = self.prog_unlit['color']
+
+        self.prb_pixel_size = self.prog_blur['pixelSize']
+
+        self.offscreen_texture = self.ctx.texture(self.window_size, 4)
+        self.offscreen_texture.repeat_x = False
+        self.offscreen_texture.repeat_y = False
+        self.offscreen = self.ctx.framebuffer(
+            color_attachments=[self.offscreen_texture],
+        )
+        self.quad = geometry.quad_2d(size=(1.0, 1.0), pos=(0.5, 0.5))
+
+    def write_mats(self, m_vp: Matrix44, m_model: Matrix44):
+        self.pr_m_vp.write(m_vp.astype('f4'))
+        self.pr_m_model.write(m_model.astype('f4'))
+
+    def load_vao(self, model_name, model):
+        self.vaos[model_name] = model.root_nodes[0].mesh.vao.instance(self.prog_unlit)
+
+    def use_framebuf(self):
+        self.offscreen.use()
+
+    def clear(self):
+        self.offscreen.clear()
+
+    def render_quad(self):
+
+        self.prb_pixel_size.write((1 / np.array(self.window_size)).astype('f4'))
+
+        # Use additive blending, this way darker outlines are dimmer and don't actually darken
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+
+        # No depth
+        glDisable(GL_DEPTH_TEST)
+
+        self.write_mats(Matrix44.identity(), Matrix44.identity())
+        self.offscreen_texture.use()
+        self.quad.render(self.prog_blur)
+
+===== C:\Users\User\Desktop\mysim\src\outline_shaders.py =====
+
+# All are modified versions of http://www.geoffprewett.com/blog/software/opengl-outline/index.html
+
+UNLIT_VERT_SHADER = '''
+#version 330
+
+uniform mat4 m_vp;
+uniform mat4 m_model;
+
+in vec4 in_position;
+in vec3 in_color;
+
+void main() {
+    gl_Position = m_vp * m_model * in_position;
+}
+'''
+
+UNLIT_FRAG_SHADER = '''
+#version 330
+
+uniform vec4 color;
+
+out vec4 out_color;
+
+void main() {
+    out_color = color;
+}
+'''
+
+BLUR_VERT_SHADER = '''
+#version 330
+
+in vec2 in_position;
+out vec2 texCoord;
+void main() {
+    texCoord = in_position;
+    // pos ranges from [(0, 0), (1, 1)], so we need to convert to OpenGL’s
+    // native coordinates of [(-1, -1], (1, 1)].
+    gl_Position = vec4(2.0 * in_position.x - 1.0, 2.0 * in_position.y - 1.0, 0.0, 1.0);
+}
+'''
+
+BLUR_FRAG_SHADER = '''
+#version 330
+
+uniform sampler2D texture;
+
+uniform vec2 pixelSize;
+in vec2 texCoord;
+
+out vec4 out_color;
+
+void main()
+{
+    vec4 color = texture2D(texture, texCoord);
+    const int WIDTH = 1;
+    bool isInside = false;
+    int count = 0;
+    float coverage = 0.0;
+    float dist = 1e6;
+    for (int y = -WIDTH;  y <= WIDTH;  ++y) {
+        for (int x = -WIDTH;  x <= WIDTH;  ++x) {
+            vec2 dUV = vec2(float(x) * pixelSize.x, float(y) * pixelSize.y);
+            vec4 textureColor = texture2D(texture, texCoord + dUV);
+            float mask = textureColor.a;
+            coverage += mask;
+            if (mask >= 0.5) {
+                dist = min(dist, sqrt(float(x * x + y * y)));
+                
+                for (int i = 0; i < 4; i++)
+                    color[i] = max(color[i], textureColor[i]);
+            }
+            if (x == 0 && y == 0) {
+                isInside = (mask > 0.5);
+                if (isInside)
+                    color = textureColor;
+            }
+            count += 1;
+        }
+    }
+    coverage /= float(count);
+    float a;
+    if (isInside) {
+        a = min(1.0, (1.0 - coverage) / 0.75);
+    } else {
+        const float solid = 0.7 * float(WIDTH);
+        const float fuzzy = float(WIDTH) - solid;
+        a = 1.0 - min(1.0, max(0.0, dist - solid) / fuzzy);
+    }
+    
+    color.a *= a;
+    out_color = color;
+}
+'''
+
+===== C:\Users\User\Desktop\mysim\src\ribbon.py =====
+
+from collections import deque
+
+from pyrr import Vector3
+
+class RibbonPoint:
+    def __init__(self, pos, vel):
+        self.pos = pos
+        self.vel = vel
+        self.time_active = 0
+        self.connected = True
+
+class RibbonEmitter:
+    def __init__(self):
+        self.points = deque()
+        self.time_since_emit = 0
+
+    def update(self, can_emit, emit_delay, emit_pos, emit_vel, lifetime, delta_time):
+        if self.time_since_emit < emit_delay:
+            self.time_since_emit += delta_time
+            if len(self.points) > 0:
+                self.points[0].connected = False
+        elif can_emit:
+            self.time_since_emit = 0
+
+            new_point = RibbonPoint(emit_pos, emit_vel)
+            self.points.insert(0, new_point)
+
+        for point in self.points:
+            point.pos += point.vel * delta_time
+            point.time_active += delta_time
+
+        # Remove dead points
+        while len(self.points) > 0 and self.points[-1].time_active > lifetime:
+            self.points.pop()
+
+===== C:\Users\User\Desktop\mysim\src\shaders.py =====
+
+# TODO: Having them hardcoded in strings kinda sucks for editing complex shaders
+
+FRAG_SHADER = '''
+#version 330
+
+// https://stackoverflow.com/questions/15095909/from-rgb-to-hsv-in-opengl-glsl
+// All components are in the range [0...1], including hue.
+vec3 rgb2hsv(vec3 c)
+{
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+// https://stackoverflow.com/questions/15095909/from-rgb-to-hsv-in-opengl-glsl
+// All components are in the range [0...1], including hue.
+vec3 hsv2rgb(vec3 c)
+{
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+uniform sampler2D Texture;
+uniform vec3 cameraPos;
+uniform vec3 ballPos;
+uniform vec4 globalColor;
+
+in FD {
+	vec3 vert;
+	vec3 norm;
+	vec2 text;
+} inData;
+
+out vec4 f_color;
+
+void main() { 
+    float distFromCam = length(cameraPos - inData.vert);
+    vec3 normFromCam = normalize(cameraPos - inData.vert);
+    float fresnelRatio = clamp(1 - dot(normFromCam, inData.norm), 0, 1);
+    
+    /* New experimental lighting that sucks
+    vec3 hsv = rgb2hsv(baseColor.xyz);
+    vec4 baseColor = texture(Texture, inData.text).rgba;
+    //hsv[0] = mod(hsv[0] - 0.05, 1);
+    vec4 baseColorShifted = vec4(hsv2rgb(hsv), baseColor[3]);
+    
+    fresnelRatio *= fresnelRatio;
+    vec3 color = baseColor.xyz * (1-fresnelRatio) + baseColorShifted.xyz * fresnelRatio;
+
+    float upFrac = (inData.norm.z + 1) / 2;
+    float litFrac = pow(upFrac, 2);
+    
+    vec3 litColor = color * litFrac;
+    vec3 unlitColor = color * (1 - litFrac) * vec3(0.9, 0.95, 1.0) * 0.5;
+
+    f_color = vec4(litColor + unlitColor, baseColor.a);
+    */
+    
+    vec4 vertColor = texture(Texture, inData.text).rgba;
+    vec3 hsv = rgb2hsv(vertColor.xyz);
+    vec3 sunLightDir = normalize(vec3(-0.3, 0.2, -1)) + normFromCam * 0.0001;
+    vec3 sunLightColor = vec3(1, 1, 0.8);
+            
+    vec3 ambientLightDir = normalize(vec3(1, 1, 1));
+    vec3 ambientLightColor = vec3(0.1, 0.15, 0.2) * 2;
+            
+    float sunLightScale = pow(dot(sunLightDir, -inData.norm) / 2 + 0.5, 2) + fresnelRatio * 0.01;
+    float ambientLightScale = dot(ambientLightDir, -inData.norm) / 2 + 0.5;
+            
+    vec3 baseColor = vertColor.xyz * ((sunLightColor * sunLightScale) + (ambientLightColor * ambientLightScale));
+    float finalExp = 0.9;
+    f_color = vec4(pow(baseColor, vec3(finalExp, finalExp, finalExp)), vertColor[3]);
+
+    bool isVibrantColor = hsv[1] > 0.8f;
+    if (isVibrantColor) {
+        // Make vibrant colors less affected by lighting and "pop" more
+        float distScale = 1 - (1 / ( 1 + (distFromCam / 900))); 
+        distScale = 0;
+        float vibrantScale = 0.2 + (0.7 * distScale);
+        
+        f_color = f_color*(1-vibrantScale) + vertColor*vibrantScale;
+    }
+
+    if (vertColor.a != 1)
+        f_color = vertColor;
+    
+    if (globalColor != vec4(0,0,0,0))
+        f_color = globalColor;
+    
+}
+ '''
+
+VERT_SHADER = '''
+#version 330
+
+uniform mat4 m_vp;
+uniform mat4 m_model;
+
+in vec3 in_position;
+in vec4 in_normal;
+in vec2 in_texcoord_0;
+
+out FD {
+	vec3 vert;
+	vec3 norm;
+	vec2 text;
+} outData;
+
+noperspective out vec2 windowPosition;
+
+void main() {
+    outData.vert = in_position;
+    
+    mat4 modelRot = m_model;
+	for (int i = 0; i < 4; i++)
+		for (int j = 0; j < 4; j++)
+			if (i == 3 || j == 3)
+				modelRot[i][j] = (i == j) ? 1 : 0;
+    
+    outData.norm = (modelRot * in_normal).xyz;
+    outData.text = in_texcoord_0;
+    gl_Position = m_vp * m_model * vec4(in_position, 1.0);
+    windowPosition = in_position.xy;
+}
+'''
+
+===== C:\Users\User\Desktop\mysim\src\socket_listener.py =====
+
+import socket
+
+import state_manager
+import json
+
+import time
+import traceback
+
+class SocketListener:
+    def __init__(self):
+        self.has_received: bool = False
+        self.buffer_size: int = 1024 * 1024
+        self.should_run = True
+
+    def run(self, port_num: int):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(('127.0.0.1', port_num))
+        sock.settimeout(0.5)
+        print("Created socket on port {}, listening...".format(port_num))
+        prev_recv_time = time.time()
+        while self.should_run:
+            try:
+                data, addr = sock.recvfrom(self.buffer_size)
+            except:
+                continue
+
+            has_received: True
+
+            try:
+                j = json.loads(data.decode("utf-8"))
+            except json.decoder.JSONDecodeError as err:
+                print("ERROR parsing received text to JSON:", err)
+
+                view_range = 10
+                start, stop = max(0, err.pos - view_range), min(err.pos + view_range, len(err.doc) - 1)
+                snippet = err.doc[start:stop].replace('\r', '').replace('\n', ' ')
+                snippet_prefix = "Received JSON: "
+                underline = (' ' * (len(snippet)//2 + len(snippet_prefix))) + '^ HERE'
+                print("\t" + snippet_prefix + snippet)
+                print("\t" + underline)
+                j = None
+
+            if not (j is None):
+                recv_time = time.time()
+
+                with state_manager.global_state_mutex:
+                    try:
+                        state_manager.global_state_manager.state.read_from_json(j)
+                    except:
+                        print("ERROR reading received JSON:")
+                        traceback.print_exc()
+
+                    state_manager.global_state_manager.state.recv_time = recv_time
+                    state_manager.global_state_manager.state.recv_interval = recv_time - prev_recv_time
+
+                prev_recv_time = time.time()
+
+    def stop_async(self):
+        self.should_run = False
+
+===== C:\Users\User\Desktop\mysim\src\states.py =====
+
+import os
+import math
+import random
+import time
+
+import pyrr.vector3
+
+from const import *
+from shaders import *
+from ribbon import RibbonEmitter
+
+import numpy as np
+
+from pyrr import Quaternion, Matrix33, Matrix44, Vector3
+
+import json
+
+class PhysState:
+    def __init__(self):
+        self.prev_pos: Vector3 = Vector3((0, 0, 0))
+        self.next_pos: Vector3 = Vector3((0, 0, 0))
+
+        self.prev_forward: Vector3 = Vector3((1, 0, 0))
+        self.next_forward: Vector3 = Vector3((1, 0, 0))
+        self.prev_up: Vector3 = Vector3((0, 0, 1))
+        self.next_up: Vector3 = Vector3((0, 0, 1))
+
+        self.has_rot: bool = False
+        self.prev_vel: Vector3 = Vector3((0, 0, 0))
+        self.next_vel: Vector3 = Vector3((0, 0, 0))
+        self.ang_vel: Vector3 = Vector3((0, 0, 0))
+
+    def rotate_with_ang_vel(self, delta_time: float):
+        next_right = self.next_up.cross(self.next_forward)
+        rot = Matrix33((
+            self.next_forward[0], next_right[0], self.next_up[0],
+            self.next_forward[1], next_right[1], self.next_up[1],
+            self.next_forward[2], next_right[2], self.next_up[2],
+        ))
+
+        quat = Quaternion.from_matrix(rot) # type: Quaternion
+
+        # https://stackoverflow.com/questions/24197182/efficient-quaternion-angular-velocity/24201879#24201879
+        s_ang_vel = self.ang_vel * delta_time # type: Vector3
+        length = s_ang_vel.length
+        half = length / 2
+        sin = math.sin(half)
+        cos = math.cos(half)
+        if length > 1e-8:
+            rot_quat = Quaternion((s_ang_vel.x * sin, s_ang_vel.y * sin, s_ang_vel.z * sin, length * cos))
+
+            new_quat = rot_quat * quat
+            new_rot = Matrix33.from_quaternion(new_quat)
+
+            self.next_forward = Vector3((
+                new_rot[0][0],
+                new_rot[1][0],
+                new_rot[2][0]
+            ))
+            self.next_up = Vector3((
+                new_rot[0][2],
+                new_rot[1][2],
+                new_rot[2][2]
+            ))
+
+    def read_from_json(self, j):
+        self.prev_pos = self.next_pos
+        self.next_pos = Vector3(j["pos"])
+
+        if not (j.get("forward") is None):
+            self.prev_forward = self.next_forward
+            self.prev_up = self.next_up
+            self.next_forward = Vector3(j["forward"])
+            self.next_up = Vector3(j["up"])
+            self.has_rot = True
+        else:
+            self.has_rot = False
+
+        self.prev_vel = self.next_vel
+        self.next_vel = Vector3(j["vel"])
+        self.ang_vel = Vector3(j["ang_vel"])
+
+    def is_teleporting(self):
+        TELEPORT_DIST_THRESH = 6000 * 0.15
+        return (self.prev_pos - self.next_pos).squared_length >= TELEPORT_DIST_THRESH**2
+
+    def get_pos(self, interp_ratio):
+        if not self.is_teleporting():
+            return self.prev_pos + (self.next_pos - self.prev_pos)*interp_ratio
+        else:
+            return self.prev_pos
+
+    def get_vel(self, interp_ratio):
+        if not self.is_teleporting():
+            return self.prev_vel + (self.next_vel - self.prev_vel)*interp_ratio
+        else:
+            return self.prev_vel
+
+    def get_forward(self, interp_ratio):
+        if self.has_rot:
+            if not self.is_teleporting():
+                return (self.prev_forward + (self.next_forward - self.prev_forward) * interp_ratio).normalized
+            else:
+                return self.prev_forward
+        else:
+            return self.next_forward
+
+    def get_up(self, interp_ratio):
+        if self.has_rot:
+            if not self.is_teleporting():
+                return (self.prev_up + (self.next_up - self.prev_up) * interp_ratio).normalized
+            else:
+                return self.prev_up
+        else:
+            return self.next_up
+
+class ControllerInputs:
+    def __init__(self):
+        self.throttle: float = 0
+        self.steer: float = 0
+
+        self.pitch: float = 0
+        self.yaw: float = 0
+        self.roll: float = 0
+
+        self.boost: bool = False
+        self.jump: bool = False
+        self.handbrake: bool = False
+
+    def read_from_json(self, j):
+        self.throttle = j["throttle"]
+        self.steer = j["steer"]
+
+        self.pitch = j["pitch"]
+        self.yaw = j["yaw"]
+        self.roll = j["roll"]
+
+        self.boost = j["boost"]
+        self.jump = j["jump"]
+        self.handbrake = j["handbrake"]
+
+class CarState:
+    def __init__(self):
+        self.team_num: int = 0  # Blue = 0, orange = 1
+
+        self.phys: PhysState = PhysState()
+
+        self.controls: ControllerInputs = ControllerInputs()
+
+        self.boost_amount: float = 0  # From 0 to 100
+        self.is_boosting = False
+        self.on_ground: bool = False
+        self.has_flipped_or_double_jumped: bool = False
+        self.is_demoed: bool = False
+
+    def read_from_json(self, j):
+        self.team_num = j["team_num"]
+
+        self.phys.read_from_json(j["phys"])
+
+        if not (j.get("controls") is None):
+            self.controls.read_from_json(j["controls"])
+
+        self.is_boosting = j["boost_amount"] < self.boost_amount
+        self.boost_amount = j["boost_amount"]
+        self.on_ground = j["on_ground"]
+        if not (j.get("has_flipped_or_double_jumped") is None):
+            self.has_flipped_or_double_jumped = j["has_flipped_or_double_jumped"]
+        self.is_demoed = j["is_demoed"]
+
+# From RLGym
+default_boost_pad_locations = (
+    (0, -4240, 70), (-1792, -4184, 70), (1792, -4184, 70), (-3072, -4096, 73), (3072, -4096, 73),
+	(- 940, -3308, 70), (940, -3308, 70), (0, -2816, 70), (-3584, -2484, 70), (3584, -2484, 70),
+	(-1788, -2300, 70), (1788, -2300, 70), (-2048, -1036, 70), (0, -1024, 70), (2048, -1036, 70),
+	(-3584, 0, 73), (-1024, 0, 70), (1024, 0, 70), (3584, 0, 73), (-2048, 1036, 70), (0, 1024, 70),
+	(2048, 1036, 70), (-1788, 2300, 70), (1788, 2300, 70), (-3584, 2484, 70), (3584, 2484, 70),
+	(0, 2816, 70), (- 940, 3310, 70), (940, 3308, 70), (-3072, 4096, 73), (3072, 4096, 73),
+	(-1792, 4184, 70), (1792, 4184, 70), (0, 4240, 70)
+)
+
+class RenderState:
+    MAX_LINES = 0x2000
+    def __init__(self):
+        self.lines = []
+
+    def read_from_json(self, j):
+        if not (j.get("lines") is None):
+            lines = j["lines"]
+            if len(lines) > RenderState.MAX_LINES:
+                raise Exception(f"Cannot render {len(lines)} lines, maximum is {RenderState.MAX_LINES}")
+
+            for line in lines:
+                try:
+                    start = Vector3(line["start"])
+                    end = Vector3(line["end"])
+                except:
+                    raise Exception(f"Invalid line format: \"{line}\", format should be [start:[x,y,z], end:[x,y,z]] with two elements")
+
+                self.lines.append([start, end])
+
+
+class GameState:
+    def __init__(self):
+        self.ball_state: PhysState = PhysState()
+        self.car_states = []
+
+        self.boost_pad_locations = []
+        for t in default_boost_pad_locations:
+            self.boost_pad_locations.append(Vector3(t))
+        self.boost_pad_states = None
+
+        self.recv_time = -1
+        self.recv_interval = -1
+
+        self.gamemode = None
+        self.render_state = RenderState()
+        
+        # Score tracking
+        self.blue_score = 0
+        self.orange_score = 0
+
+    def is_boost_big(self, idx):
+        return self.boost_pad_locations[idx].z == 73
+
+    def read_from_json(self, j):
+
+        self.ball_state.read_from_json(j["ball_phys"])
+
+        j_cars = j["cars"]
+        if len(self.car_states) != len(j_cars):
+            # Car amount changed, remake cars array
+            self.car_states = []
+            for j_car in j_cars:
+                car_state = CarState()
+                car_state.read_from_json(j_car)
+                self.car_states.append(car_state)
+        else:
+            # Update the cars we already have
+            for i in range(len(self.car_states)):
+                self.car_states[i].read_from_json(j_cars[i])
+
+        if not (j.get("boost_pad_locations") is None):
+            self.boost_pad_locations = []
+            for pos in j.get("boost_pad_locations"):
+                self.boost_pad_locations.append(Vector3(pos))
+
+        if not (j.get("boost_pad_states") is None):
+            self.boost_pad_states = j.get("boost_pad_states")
+
+            if len(self.boost_pad_states) != len(self.boost_pad_locations):
+                raise ("Number of boost pad states ({}) does not match number of boost pad locations ({})"
+                       .format(len(self.boost_pad_states), len(self.boost_pad_locations)))
+        else:
+            self.boost_pad_states = None
+
+        if not (j.get("gamemode") is None):
+            self.gamemode = j["gamemode"].lower()
+        else:
+            self.gamemode = "soccar"
+
+        self.render_state = RenderState()
+        if not (j.get("render") is None):
+            self.render_state.read_from_json(j["render"])
+        
+        # Read score information from JSON
+        # Support multiple formats for flexibility
+        if "blue_score" in j and "orange_score" in j:
+            self.blue_score = int(j["blue_score"])
+            self.orange_score = int(j["orange_score"])
+        elif "score" in j:
+            # If score is sent as a list [blue, orange]
+            if isinstance(j["score"], list) and len(j["score"]) >= 2:
+                self.blue_score = int(j["score"][0])
+                self.orange_score = int(j["score"][1])
+            # If score is sent as a dict {"blue": 0, "orange": 0}
+            elif isinstance(j["score"], dict):
+                self.blue_score = int(j["score"].get("blue", 0))
+                self.orange_score = int(j["score"].get("orange", 0))
+        elif "scores" in j:
+            # Alternative format
+            if isinstance(j["scores"], list) and len(j["scores"]) >= 2:
+                self.blue_score = int(j["scores"][0])
+                self.orange_score = int(j["scores"][1])
+
+===== C:\Users\User\Desktop\mysim\src\state_manager.py =====
+
+from states import *
+from threading import Lock
+
+class StateManager:
+    state: GameState = GameState()
+
+global_state_manager = StateManager()
+global_state_mutex = Lock()
+
+===== C:\Users\User\Desktop\mysim\src\ui.py =====
+
+import string
+
+from pathlib import Path
+
+import moderngl_window
+import moderngl_window.context.pyqt5.window as qtw
+
+from PyQt5 import QtOpenGL, QtWidgets, QtGui
+from PyQt5.QtCore import QSize, Qt, QTimer, QRect, QRectF
+from PyQt5.QtGui import QScreen, QColor, QFontMetrics
+from PyQt5.Qt import QPainter, QWidget, pyqtSlot, QEvent
+
+
+from config import Config, ConfigVal
+
+from const import WINDOW_SIZE_X, WINDOW_SIZE_Y
+
+_g_ui_widget = None
+
+_g_scaling_factor = 1
+def update_scaling_factor(app: QtWidgets.QApplication):
+    global _g_scaling_factor
+
+    # Make a test label
+    alphabet = string.ascii_lowercase[:14]
+    test_label = QtWidgets.QLabel(alphabet)
+    test_label.setStyleSheet(app.styleSheet())
+    test_label.ensurePolished()
+
+    font_height = test_label.fontMetrics().height()
+
+    _g_scaling_factor = font_height / 13
+
+    print("Scaling factor updated to", _g_scaling_factor)
+
+def get_scaling_factor():
+    return _g_scaling_factor
+
+def set_target_size(widget: QtWidgets.QWidget):
+    base_size = QSize(*widget.SIZE)
+    base_size.setWidth(round(base_size.width() * get_scaling_factor()))
+    base_size.setHeight(round(base_size.height() * get_scaling_factor()))
+    min_size = widget.sizeHint()
+
+    #if widget.layout() is not None:
+    #    min_size = widget.layout().sizeHint()
+    #    min_size += QSize(widget.layout().spacing(), widget.layout().spacing()) * 2
+
+    size = QSize(max(base_size.width(), min_size.width()), max(base_size.height(), min_size.height()))
+    widget.setFixedSize(size)
+    widget.resize(size)
+
+class QConfigVal(QWidget):
+    FLOAT_SLIDER_PREC = 100
+
+    def __init__(self, name: str, config_val: ConfigVal):
+        QWidget.__init__(self)
+
+        self.name = name
+        self.config_val = config_val
+
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setAutoFillBackground(True)
+
+        self.layout = QtWidgets.QVBoxLayout(self)
+        self.layout.setAlignment(Qt.AlignTop)
+
+        self.label = QtWidgets.QLabel("...")
+
+        self.slider = QtWidgets.QSlider(Qt.Horizontal, self)
+        self.slider.setFixedHeight(round(10 * get_scaling_factor()))
+
+        self.float_mode = (config_val.max - config_val.min) < 10
+
+        if self.float_mode:
+            self.slider.setRange(0, self.FLOAT_SLIDER_PREC)
+            val_frac = (config_val.val - config_val.min) / (config_val.max - config_val.min)
+            self.slider.setValue(round(val_frac * self.FLOAT_SLIDER_PREC))
+        else:
+            self.slider.setRange(round(config_val.min), round(config_val.max))
+            self.slider.setValue(round(config_val.val))
+
+        self.slider.valueChanged.connect(self.on_val_changed)
+
+        self.on_val_changed()
+
+        self.layout.addWidget(self.label)
+        self.layout.addWidget(self.slider)
+
+    def get_beautified_name(self):
+        bname = self.name.replace('_''', ' ').capitalize()
+        return bname
+
+    @pyqtSlot()
+    def on_val_changed(self):
+        if self.float_mode:
+            slider_frac = self.slider.value() / self.FLOAT_SLIDER_PREC
+            self.config_val.val = self.config_val.min + (self.config_val.max - self.config_val.min) * slider_frac
+        else:
+            self.config_val.val = self.slider.value()
+        self.label.setText(self.get_beautified_name() + ": " + str(self.config_val.val))
+
+class QEditConfigWidget(QWidget):
+    SIZE = (300, 500)
+
+    def __init__(self, config: Config):
+        QWidget.__init__(self)
+
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setAutoFillBackground(True)
+
+        self.setLayout(QtWidgets.QVBoxLayout(self))
+
+        self.text_label = QtWidgets.QLabel("Settings:\n")
+        self.layout().addWidget(self.text_label)
+
+        self.config = config
+
+        self.camera_group = QtWidgets.QGroupBox("Camera")
+        self.camera_group_layout = QtWidgets.QVBoxLayout(self)
+        self.camera_group.setLayout(self.camera_group_layout)
+        self.layout().addWidget(self.camera_group)
+
+        for name, obj in self.config.__dict__.items():
+            if isinstance(obj, ConfigVal):
+                config_val = obj # type: ConfigVal
+
+                widget = QConfigVal(name, config_val)
+
+                if name.startswith("camera_"):
+                    self.camera_group_layout.addWidget(widget)
+
+        # Boost colors group
+        self.boost_group = QtWidgets.QGroupBox("Boost Colors")
+        self.boost_group_layout = QtWidgets.QVBoxLayout(self)
+        self.boost_group.setLayout(self.boost_group_layout)
+        self.layout().addWidget(self.boost_group)
+
+        # Team 0 (Blue) color button
+        self.team0_btn = QtWidgets.QPushButton("Team 0 Color")
+        self.team0_btn.clicked.connect(lambda: self.on_pick_color(0))
+        self.boost_group_layout.addWidget(self.team0_btn)
+
+        # Team 1 (Orange) color button
+        self.team1_btn = QtWidgets.QPushButton("Team 1 Color")
+        self.team1_btn.clicked.connect(lambda: self.on_pick_color(1))
+        self.boost_group_layout.addWidget(self.team1_btn)
+
+        # Initialize button colors from config
+        self.update_color_buttons()
+
+        self.footer_label = QtWidgets.QLabel("\n(Click outside this area to close settings)")
+        # TODO: Kinda hacky, ideally use setDisabled(True) and add disabled color to stylesheet?
+        self.footer_label.setStyleSheet("color: gray")
+        self.layout().addWidget(self.footer_label)
+
+        set_target_size(self)
+
+    def update(self):
+        super().update()
+
+    def rgb_tuple_to_qcolor(self, tup):
+        # tup is (r,g,b) floats 0..1
+        r = round(tup[0] * 255)
+        g = round(tup[1] * 255)
+        b = round(tup[2] * 255)
+        return QColor(r, g, b)
+
+    def qcolor_to_rgb_tuple(self, qcol: QColor):
+        return (qcol.red() / 255.0, qcol.green() / 255.0, qcol.blue() / 255.0)
+
+    def update_color_buttons(self):
+        col0 = self.rgb_tuple_to_qcolor(self.config.boost_color_team0)
+        col1 = self.rgb_tuple_to_qcolor(self.config.boost_color_team1)
+        self.team0_btn.setStyleSheet(f"background-color: {col0.name()}")
+        self.team1_btn.setStyleSheet(f"background-color: {col1.name()}")
+
+    def on_pick_color(self, team_idx: int):
+        # Open QColorDialog and set config value
+        if team_idx == 0:
+            start_col = self.rgb_tuple_to_qcolor(self.config.boost_color_team0)
+        else:
+            start_col = self.rgb_tuple_to_qcolor(self.config.boost_color_team1)
+
+        col = QtWidgets.QColorDialog.getColor(start_col, self, "Select Boost Color")
+        if col.isValid():
+            tup = self.qcolor_to_rgb_tuple(col)
+            if team_idx == 0:
+                self.config.boost_color_team0 = tup
+            else:
+                self.config.boost_color_team1 = tup
+            self.update_color_buttons()
+
+class QUIBarWidget(QWidget):
+    SIZE = (150, 100)
+
+    def __init__(self, parent_window):
+        QWidget.__init__(self)
+
+        self.config_edit_popup = None
+
+        self.parent_window = parent_window
+
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setAutoFillBackground(True)
+
+        vbox = QtWidgets.QFormLayout()
+
+        self.text_label = QtWidgets.QLabel("...")
+        vbox.addWidget(self.text_label)
+
+        self.edit_config_button = QtWidgets.QPushButton("Edit Settings")
+        self.edit_config_button.clicked.connect(self.on_edit_config)
+        # Completely disable focus and space key activation for this button
+        self.edit_config_button.setAutoDefault(False)
+        self.edit_config_button.setDefault(False)
+        self.edit_config_button.setFocusPolicy(Qt.NoFocus)
+        vbox.addWidget(self.edit_config_button)
+
+        self.setLayout(vbox)
+
+        # Boost meter label (bottom right)
+        self.boost_label = QtWidgets.QLabel("", parent_window)
+        self.boost_label.setStyleSheet("""
+            color: white;
+            font-size: 24px;
+            font-weight: bold;
+            background: rgba(0, 0, 0, 0);
+            background-color: rgba(0, 0, 0, 0);
+            border: 0px solid transparent;
+        """)
+        self.boost_label.setAlignment(Qt.AlignCenter)
+        self.boost_label.setAutoFillBackground(False)
+        self.boost_label.hide()
+
+        set_target_size(self)
+
+        global _g_ui_widget
+        _g_ui_widget = self
+
+    def update(self):
+        super().update()
+
+    @pyqtSlot()
+    def on_edit_config(self):
+        self.parent_window.toggle_edit_config()
+
+    def set_text(self, text: str):
+        self.text_label.setText(text)
+
+    def set_boost(self, boost_amount: float, window_width: int, window_height: int):
+        """Update boost meter label position and text"""
+        if boost_amount >= 0:
+            self.boost_label.setText(str(int(boost_amount)))
+
+            # Position in bottom right (centered on the circle)
+            radius = 50
+            margin = 30
+            center_x = window_width - radius - margin
+            center_y = window_height - radius - margin
+
+            # Position label at center of circle
+            label_width = 60
+            label_height = 40
+            self.boost_label.setGeometry(
+                center_x - label_width // 2,
+                center_y - label_height // 2,
+                label_width,
+                label_height
+            )
+            self.boost_label.show()
+        else:
+            self.boost_label.hide()
+
+def get_ui() -> QUIBarWidget:
+    return _g_ui_widget
+
+class QScoreboardWidget(QWidget):
+    SIZE = (300, 60)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.team0_score = 0
+        self.team1_score = 0
+        self.team0_name = "BLUE"
+        self.team1_name = "ORANGE"
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setAutoFillBackground(False)
+        set_target_size(self)
+
+    def set_scores(self, team0_score: int, team1_score: int):
+        """Update scoreboard values."""
+        self.team0_score = team0_score
+        self.team1_score = team1_score
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = self.rect()
+        width = rect.width()
+        height = rect.height()
+
+        # Background bar
+        painter.setBrush(QColor(30, 30, 30, 180))
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(rect, 10, 10)
+
+        # Team colors
+        blue_color = QColor(80, 150, 255)
+        orange_color = QColor(255, 140, 0)
+
+        # Fonts
+        font = painter.font()
+        font.setBold(True)
+        font.setPointSize(int(16 * get_scaling_factor()))
+        painter.setFont(font)
+
+        # Blue side
+        painter.setPen(blue_color)
+        painter.drawText(QRectF(10, 0, width / 2 - 10, height),
+                         Qt.AlignVCenter | Qt.AlignLeft,
+                         f"{self.team0_name}: {self.team0_score}")
+
+        # Orange side
+        painter.setPen(orange_color)
+        painter.drawText(QRectF(width / 2, 0, width / 2 - 10, height),
+                         Qt.AlignVCenter | Qt.AlignRight,
+                         f"{self.team1_score} : {self.team1_name}")
+
+class QRSVWindow(QtWidgets.QMainWindow):
+    def __init__(self, gl_widget):
+        super().__init__()
+
+        self.setWindowTitle("RocketSimVis")
+
+        path = Path(__file__).parent.resolve() / "qt_style_sheet.css"
+        self.setStyleSheet(path.read_text())
+
+        # Set the central widget of the Window.
+        self.gl_widget = gl_widget
+        self.setCentralWidget(self.gl_widget)
+
+        self.base_layout = QtWidgets.QVBoxLayout(self)
+
+        self.bar_widget = QUIBarWidget(self)
+        self.layout().addWidget(self.bar_widget)
+
+        self.edit_config_widget = QEditConfigWidget(self.gl_widget.config)
+        self.layout().addWidget(self.edit_config_widget)
+        self.edit_config_widget.hide()
+
+        # Add scoreboard widget (top-center)
+        self.scoreboard = QScoreboardWidget(self)
+
+        self.scoreboard.setGeometry(
+        (self.width() - self.scoreboard.width()) // 2,
+        10,
+        self.scoreboard.width(),
+        self.scoreboard.height()
+        )
+        self.scoreboard.show()
+
+        self.resize(WINDOW_SIZE_X, WINDOW_SIZE_Y)
+
+        self.installEventFilter(self)
+        self.centralWidget().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.MouseButtonPress:
+            if event.button() == Qt.LeftButton:
+                press_pos = event.pos()
+
+                # Close config window if we click outside of it
+                if self.edit_config_widget.isVisible():
+                    if not (press_pos in self.edit_config_widget.geometry()):
+                        self.toggle_edit_config()
+        elif event.type() == QEvent.KeyPress:
+            # Block Space key from triggering UI actions
+            if event.key() == Qt.Key_Space:
+                # Only forward to GL widget, don't process as UI hotkey
+                self.gl_widget.keyPressEvent(event)
+                return True  # Event consumed
+            else:
+                self.gl_widget.keyPressEvent(event)
+
+        return super().eventFilter(obj, event)
+
+    def toggle_edit_config(self):
+        if not self.edit_config_widget.isVisible():
+            self.edit_config_widget.show()
+
+            size = self.edit_config_widget.size()
+
+            # Don't exceed our window size
+            size.setWidth(min(size.width(), self.width()))
+            size.setHeight(min(size.height(), self.height()))
+
+            self.edit_config_widget.setFixedSize(size)
+
+            self.edit_config_widget.setGeometry(
+                0, self.bar_widget.height() + 20,
+                size.width(), size.height()
+            )
+        else:
+            self.edit_config_widget.hide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "scoreboard"):
+            # Keep scoreboard centered at top
+            self.scoreboard.move(
+                (self.width() - self.scoreboard.width()) // 2,
+                10
+            )
+

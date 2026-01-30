@@ -1,0 +1,13 @@
+{
+    "return_stat": {
+        "count": 1129800,
+        "mean": 104.23822651697675,
+        "var": 8163721062.036763
+    },
+    "run_id": "by20ykwz",
+    "skill_ratings": {
+        "1v1": 183.6357421875
+    },
+    "total_iterations": 7532,
+    "total_timesteps": 615061504
+}

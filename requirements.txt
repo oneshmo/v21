@@ -1,0 +1,8 @@
+moderngl
+moderngl-window
+PyOpenGL
+pyrr
+numpy
+pywavefront
+pyqt5
+matplotlib

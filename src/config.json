@@ -1,0 +1,24 @@
+{
+    "camera_distance": 365,
+    "camera_height": 158,
+    "camera_fov": 85,
+    "camera_bird_fov": 60,
+    "camera_lean_height_scale": 1.0,
+    "camera_lean_dist_scale": 0.1,
+    "camera_lean_min_height_clamp": 300,
+    "use_car_colors": true,
+    "car_blue_color": [
+        0.0,
+        1.0,
+        1.0,
+        1.0
+    ],
+    "car_orange_color": [
+        1.0,
+        0.6313725490196078,
+        1.0,
+        1.0
+    ],
+    "show_ball_prediction": true,
+    "show_controls": false
+}
